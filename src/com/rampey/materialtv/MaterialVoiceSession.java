@@ -305,8 +305,8 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         } catch (Exception ignored) { }
     }
 
-    private String selectedRoute() { return "cloud_audio"; }
-    private String modelFor(String route) { return VoiceAgent.AUDIO_MODEL; }
+    private String selectedRoute() { return "local_stt"; }
+    private String modelFor(String route) { return "cloud_audio".equals(route) ? VoiceAgent.AUDIO_MODEL : VoiceAgent.MODEL; }
     private void updateControls() {
         controls.setText("Back to close · Menu for voice settings");
     }

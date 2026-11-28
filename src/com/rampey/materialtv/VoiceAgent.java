@@ -17,8 +17,8 @@ import java.nio.file.Files;
  * Runs on a background thread; the caller posts the result to the main thread.
  */
 final class VoiceAgent {
-    static final String MODEL = "google/gemini-3.8-flash";          // typed requests and goal setting
-    static final String AUDIO_MODEL = "google/gemini-3.8-flash";   // spoken requests: hears and decides in one call
+    static final String MODEL = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free";          // typed requests and goal setting
+    static final String AUDIO_MODEL = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free";   // spoken requests: hears and decides in one call
     private static final String ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
 
     static final class Result {
@@ -83,7 +83,6 @@ final class VoiceAgent {
             JSONObject body = new JSONObject()
                     .put("model", AUDIO_MODEL)
                     .put("max_tokens", 1024)
-                    .put("reasoning", new JSONObject().put("effort", "minimal"))
                     .put("usage", new JSONObject().put("include", true))
                     .put("response_format", new JSONObject().put("type", "json_object"))
                     .put("messages", new JSONArray()
@@ -134,7 +133,7 @@ final class VoiceAgent {
             String key = new String(Files.readAllBytes(keyFile.toPath()), StandardCharsets.UTF_8).trim();
             JSONObject body = new JSONObject()
                     .put("model", MODEL)
-                    .put("max_tokens", 400)
+                    .put("max_tokens", 800).put("reasoning", new JSONObject().put("effort", "minimal"))
                     .put("temperature", 0)
                     .put("usage", new JSONObject().put("include", true))
                     .put("response_format", new JSONObject().put("type", "json_object"))

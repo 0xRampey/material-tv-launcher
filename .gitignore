@@ -8,3 +8,8 @@ voice-deps/
 openrouter_key
 __pycache__/
 *.pyc
+
+# Local Moonshine STT weights
+assets/voice/*.ort
+assets/voice/tokens.txt
+
