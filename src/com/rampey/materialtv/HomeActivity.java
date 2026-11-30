@@ -204,9 +204,21 @@ public class HomeActivity extends Activity {
     private ValueAnimator colorAnimator;
     private final Map<Integer, Typeface> clockFonts = new HashMap<>();
 
+    private boolean timeReceiverRegistered;
+    private final android.content.BroadcastReceiver timeReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, Intent intent) {
+            handler.removeCallbacks(tick);
+            handler.post(tick);
+            String action = intent == null ? null : intent.getAction();
+            if (Intent.ACTION_TIME_CHANGED.equals(action) || Intent.ACTION_DATE_CHANGED.equals(action)) {
+                refreshDockSoon();
+            }
+        }
+    };
+
     /** Clock weight through the day: 250 at night, rising to 430 by mid-morning, easing back after sunset. */
-    private static int clockWeight() {
-        java.util.Calendar cal = java.util.Calendar.getInstance();
+    private int clockWeight() {
+        java.util.Calendar cal = ClockSync.calendar(this);
         float h = cal.get(java.util.Calendar.HOUR_OF_DAY) + cal.get(java.util.Calendar.MINUTE) / 60f;
         float[][] keys = {{0, 250}, {5, 250}, {9, 430}, {17, 430}, {21, 300}, {24, 250}};
         for (int i = 0; i < keys.length - 1; i++) {
@@ -251,15 +263,16 @@ public class HomeActivity extends Activity {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            Date now = new Date();
-            String time = new SimpleDateFormat("h:mm", Locale.getDefault()).format(now);
+            long nowMs = ClockSync.nowMillis(HomeActivity.this);
+            String time = ClockSync.formatTime(HomeActivity.this, nowMs);
             if (clock.getText().length() == 0) {
                 clock.setText(time);
                 clock.setTypeface(clockFont(clockWeight()));
             } else if (!time.contentEquals(clock.getText())) {
                 changeClock(time);
             }
-            date.setText(new SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(now));
+            date.setText(ClockSync.formatDate(nowMs));
+            handler.removeCallbacks(this);
             handler.postDelayed(this, 15_000);
         }
     };
@@ -276,6 +289,10 @@ public class HomeActivity extends Activity {
         if (pendingResume != null) { pendingResume.cancel(); pendingResume = null; }
         fillDock();
         if (showingApps) fillApps();
+        if (!timeReceiverRegistered) {
+            ClockSync.registerTimeReceiver(this, timeReceiver);
+            timeReceiverRegistered = true;
+        }
         handler.removeCallbacks(tick);
         handler.post(tick);
         drifting = true;
@@ -296,6 +313,10 @@ public class HomeActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        if (timeReceiverRegistered) {
+            try { unregisterReceiver(timeReceiver); } catch (IllegalArgumentException ignored) { }
+            timeReceiverRegistered = false;
+        }
         handler.removeCallbacks(tick);
         // Nothing animates while another app is on screen: no CPU or GPU use in the background.
         drifting = false;
@@ -417,16 +438,14 @@ public class HomeActivity extends Activity {
         bar.addView(when, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.TOP));
 
         nav = new ButtonGroup(this, font(600), palette,
-                new String[]{"Home", "Apps", "Ask", "Settings"},
+                new String[]{"Home", "Apps", "AI", "Settings"},
                 new int[]{R.drawable.ic_home, R.drawable.ic_apps, R.drawable.ic_ask, R.drawable.ic_settings},
                 new boolean[]{true, true, false, false},
                 index -> {
                     if (index == 0) showHome();
                     else if (index == 1) showApps();
-                    else if (index == 2) {
-                        if (!AssistantSetup.hasKey(this) || !AssistService.showAssistant())
-                            startActivity(new Intent(this, TvControlActivity.class).putExtra("voice_setup", true));
-                    } else launch(new Intent(this, TvControlActivity.class));
+                    else if (index == 2) startActivity(new Intent(this, TvControlActivity.class));
+                    else launch(new Intent(Settings.ACTION_SETTINGS));
                 });
         nav.select(0);
         bar.addView(nav, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.TOP));
@@ -478,27 +497,56 @@ public class HomeActivity extends Activity {
             "com.android.tv.settings", "com.google.android.apps.tv.launcherx", "com.google.android.tungsten.setupwraith",
             "com.google.android.katniss", "com.android.vending", "com.android.systemui"));
 
-    /** The dock: most-used apps of the last 14 days (left = most used), topped up from the TV's other installed apps. */
+    /** The dock: hybrid of on-device UsageStats (last 14 days) and local launch history, topped up from installed apps. */
     private List<String> dockApps() {
         List<String> out = new ArrayList<>();
         // Screensaver apps rack up "use" while the screensaver runs: they never count toward the dock.
         java.util.Set<String> screensavers = new java.util.HashSet<>();
         for (ResolveInfo r : pm.queryIntentServices(new Intent("android.service.dreams.DreamService"), 0))
             screensavers.add(r.serviceInfo.packageName);
+
+        Map<String, Long> fgTime = new HashMap<>();
+        Map<String, Long> lastUsed = new HashMap<>();
         try {
             android.app.usage.UsageStatsManager usm = getSystemService(android.app.usage.UsageStatsManager.class);
-            long now = System.currentTimeMillis();
-            List<android.app.usage.UsageStats> used = new ArrayList<>(usm.queryAndAggregateUsageStats(now - 14L * 86_400_000L, now).values());
-            used.sort((a, b) -> Long.compare(b.getTotalTimeInForeground(), a.getTotalTimeInForeground()));
-            for (android.app.usage.UsageStats u : used) {
-                if (out.size() >= DOCK_SIZE || u.getTotalTimeInForeground() < 60_000) break;
-                String pkg = u.getPackageName();
-                if (pkg.equals(getPackageName()) || NOT_IN_DOCK.contains(pkg) || screensavers.contains(pkg) || launchIntent(pkg) == null) continue;
-                out.add(pkg);
+            if (usm != null) {
+                long now = System.currentTimeMillis();
+                for (android.app.usage.UsageStats u : usm.queryAndAggregateUsageStats(now - 14L * 86_400_000L, now).values()) {
+                    if (u.getTotalTimeInForeground() >= 15_000) fgTime.put(u.getPackageName(), u.getTotalTimeInForeground());
+                }
+                for (android.app.usage.UsageStats u : usm.queryAndAggregateUsageStats(now - 90L * 86_400_000L, now).values()) {
+                    lastUsed.put(u.getPackageName(), u.getLastTimeUsed());
+                }
             }
         } catch (RuntimeException ignored) {
-            // No usage access: the dock fills from installed apps below.
+            // No usage access or skewed clock: local launch history still ranks the dock.
         }
+
+        Map<String, Integer> localCounts = AppUsageStore.counts(this);
+        Map<String, Long> localSeq = AppUsageStore.sequences(this);
+        Set<String> rankedCandidates = new LinkedHashSet<>();
+        rankedCandidates.addAll(fgTime.keySet());
+        rankedCandidates.addAll(localCounts.keySet());
+
+        List<String> scored = new ArrayList<>();
+        for (String pkg : rankedCandidates) {
+            if (pkg.equals(getPackageName()) || NOT_IN_DOCK.contains(pkg) || screensavers.contains(pkg) || launchIntent(pkg) == null) continue;
+            scored.add(pkg);
+        }
+        scored.sort((a, b) -> {
+            double scoreA = (fgTime.getOrDefault(a, 0L) / 60_000.0) + (localCounts.getOrDefault(a, 0) * 15.0);
+            double scoreB = (fgTime.getOrDefault(b, 0L) / 60_000.0) + (localCounts.getOrDefault(b, 0) * 15.0);
+            int byScore = Double.compare(scoreB, scoreA);
+            if (byScore != 0) return byScore;
+            int bySeq = Long.compare(localSeq.getOrDefault(b, 0L), localSeq.getOrDefault(a, 0L));
+            if (bySeq != 0) return bySeq;
+            return Long.compare(lastUsed.getOrDefault(b, 0L), lastUsed.getOrDefault(a, 0L));
+        });
+        for (String pkg : scored) {
+            if (out.size() >= DOCK_SIZE) break;
+            out.add(pkg);
+        }
+
         // HDMI devices that name themselves (CEC), e.g. "PlayStation 5", take the TV input app's place.
         String inputApp = inputApp();
         List<String> devices = cecDevices();
@@ -512,23 +560,29 @@ public class HomeActivity extends Activity {
             for (String d : devices) if (out.size() < DOCK_SIZE) out.add(d);
         }
         boolean devicesShown = !devices.isEmpty() && out.contains(devices.get(0));
-        // Top up from this TV's own installed apps: most recently used first, then the newest installs.
+
+        // Top up from the last saved dock first, then installed Leanback + standard apps.
         if (out.size() < DOCK_SIZE) {
-            java.util.Map<String, Long> lastUsed = new java.util.HashMap<>();
-            try {
-                android.app.usage.UsageStatsManager usm = getSystemService(android.app.usage.UsageStatsManager.class);
-                long now = System.currentTimeMillis();
-                for (android.app.usage.UsageStats u : usm.queryAndAggregateUsageStats(now - 90L * 86_400_000L, now).values())
-                    lastUsed.put(u.getPackageName(), u.getLastTimeUsed());
-            } catch (RuntimeException ignored) {
+            for (String pkg : AppUsageStore.savedDock(this)) {
+                if (out.size() >= DOCK_SIZE) break;
+                if (!out.contains(pkg) && !pkg.equals(getPackageName()) && !NOT_IN_DOCK.contains(pkg)
+                        && !screensavers.contains(pkg) && !(devicesShown && pkg.equals(inputApp)) && launchIntent(pkg) != null) {
+                    out.add(pkg);
+                }
             }
+        }
+        if (out.size() < DOCK_SIZE) {
             List<String> rest = new ArrayList<>();
-            for (ResolveInfo info : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER), 0)) {
-                String pkg = info.activityInfo.packageName;
-                if (!out.contains(pkg) && !rest.contains(pkg) && !pkg.equals(getPackageName()) && !NOT_IN_DOCK.contains(pkg)
-                        && !screensavers.contains(pkg) && !(devicesShown && pkg.equals(inputApp))) rest.add(pkg);
+            for (String category : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+                for (ResolveInfo info : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(category), 0)) {
+                    String pkg = info.activityInfo.packageName;
+                    if (!out.contains(pkg) && !rest.contains(pkg) && !pkg.equals(getPackageName()) && !NOT_IN_DOCK.contains(pkg)
+                            && !screensavers.contains(pkg) && !(devicesShown && pkg.equals(inputApp))) rest.add(pkg);
+                }
             }
             rest.sort((a, b) -> {
+                int bySeq = Long.compare(localSeq.getOrDefault(b, 0L), localSeq.getOrDefault(a, 0L));
+                if (bySeq != 0) return bySeq;
                 int byUse = Long.compare(lastUsed.getOrDefault(b, 0L), lastUsed.getOrDefault(a, 0L));
                 return byUse != 0 ? byUse : Long.compare(installTime(b), installTime(a));
             });
@@ -537,6 +591,7 @@ public class HomeActivity extends Activity {
                 out.add(pkg);
             }
         }
+        AppUsageStore.saveDock(this, out);
         return out;
     }
 
@@ -1021,6 +1076,11 @@ public class HomeActivity extends Activity {
     private void launch(Intent intent) {
         try {
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            String pkg = intent.getPackage();
+            if (pkg == null && intent.getComponent() != null) pkg = intent.getComponent().getPackageName();
+            if (pkg != null && !pkg.equals(getPackageName()) && !NOT_IN_DOCK.contains(pkg)) {
+                AppUsageStore.recordLaunch(this, pkg);
+            }
         } catch (ActivityNotFoundException | SecurityException ignored) {
         }
     }
@@ -1269,7 +1329,7 @@ public class HomeActivity extends Activity {
         if (!foreground || nowCard == null) return;
         updateBadges();
         if (!active && !showingApps && lastPkg != null
-                && System.currentTimeMillis() - lastSeenAt < REMEMBER_MS && launchIntent(lastPkg) != null) {
+                && android.os.SystemClock.elapsedRealtime() - lastSeenAt < REMEMBER_MS && launchIntent(lastPkg) != null) {
             showRemembered();
             return;
         }
@@ -1331,7 +1391,7 @@ public class HomeActivity extends Activity {
         lastPosition = st.getPosition();
         lastUpdateTime = st.getLastPositionUpdateTime();
         lastSpeed = st.getPlaybackSpeed();
-        lastSeenAt = System.currentTimeMillis();
+        lastSeenAt = android.os.SystemClock.elapsedRealtime();
         if (lastState == PlaybackState.STATE_PLAYING || lastState == PlaybackState.STATE_BUFFERING) sessionPlayFailed = false;
         handler.removeCallbacks(expire);
     }
@@ -1342,7 +1402,7 @@ public class HomeActivity extends Activity {
         lastState = PlaybackState.STATE_PAUSED;
         lastSpeed = 0f;
         lastUpdateTime = android.os.SystemClock.elapsedRealtime();
-        lastSeenAt = System.currentTimeMillis();
+        lastSeenAt = android.os.SystemClock.elapsedRealtime();
         sessionPlayFailed = false;
         handler.removeCallbacks(expire);
         handler.postDelayed(expire, REMEMBER_MS);
