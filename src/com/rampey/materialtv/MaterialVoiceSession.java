@@ -184,7 +184,7 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         present();
         startupTiming("show_to_present", showStarted);
         android.util.Log.i("MaterialTvVoice", "assistant show route=" + route);
-        if (!agent.hasKey()) { Voice.cancelPress(); message("Add your OpenRouter key in Settings → Voice assistant", 4000); return; }
+        if (!agent.hasKey()) { Voice.cancelPress(); message("Add your OpenRouter key in the AI menu", 4000); return; }
         if (getContext().checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Voice.cancelPress(); message("Microphone permission is needed", 4000); return;
         }
@@ -253,8 +253,7 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
                 record(at, route, heard, result, acted, note, started, ready[0], finished);
                 if (!active || turn != generation) return;
                 if (result.error != null) {
-                    message(result.error.matches(".*OpenRouter said 40[123].*") ? "Check the OpenRouter key"
-                            : "Couldn't complete that. Please try again", 3000);
+                    message(friendlyError(result), 3500);
                     return;
                 }
                 if (useCloud && result.heard.trim().isEmpty()) {
@@ -276,8 +275,9 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
                         long started, long ready, long finished) {
         try {
             JSONObject firstAction = result.actions.optJSONObject(0);
+            String usedModel = result.modelUsed != null && !result.modelUsed.isEmpty() ? result.modelUsed : modelFor(route);
             JSONObject log = new JSONObject().put("at", at).put("route", route).put("surface", "assistant")
-                    .put("model", modelFor(route)).put("experimental", true)
+                    .put("model", usedModel).put("experimental", true)
                     .put("interpreter", result.interpreter).put("dispatch_attempted", acted)
                     .put("acted", acted && actions.lastError() == null && result.actions.length() > 0)
                     .put("action_error", actions.lastError() == null ? JSONObject.NULL : actions.lastError())
@@ -298,15 +298,33 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
                     .put("hearing_ms", heard.finishedElapsedMs - heard.startedElapsedMs)
                     .put("model_ms", ready - started).put("action_ms", acted ? finished - ready : 0)
                     .put("turn_ms", finished - heard.startedElapsedMs)
-                    .put("error", result.error == null ? JSONObject.NULL : result.error);
+                    .put("http_code", result.httpCode)
+                    .put("error", result.error == null ? JSONObject.NULL : result.error)
+                    .put("error_detail", result.detail == null || result.detail.isEmpty() ? JSONObject.NULL : result.detail);
             // Measurements only: recordings and spoken words are not written to the assistant log.
             Files.write(new File(getContext().getExternalFilesDir(null), "voice.jsonl").toPath(),
                     (log + "\n").getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (Exception ignored) { }
     }
 
+    private static String friendlyError(VoiceAgent.Result result) {
+        switch (result.httpCode) {
+            case 401: return "Invalid OpenRouter key";
+            case 402: return "OpenRouter credits too low for this model";
+            case 403: return "OpenRouter key or model access denied";
+            case 404: return "Model unavailable. Check model or OpenRouter privacy settings";
+            case 429: return "Model rate-limited. Try again or switch model in AI";
+            case 400: return "Model rejected request. Try another model in AI";
+            default: return "Couldn't complete that. Please try again";
+        }
+    }
+
     private String selectedRoute() { return "local_stt"; }
-    private String modelFor(String route) { return "cloud_audio".equals(route) ? VoiceAgent.AUDIO_MODEL : VoiceAgent.MODEL; }
+    private String modelFor(String route) {
+        String custom = agent == null ? "" : agent.configuredModel();
+        if (!custom.isEmpty()) return custom;
+        return "cloud_audio".equals(route) ? VoiceAgent.AUDIO_MODEL : VoiceAgent.MODEL;
+    }
     private void updateControls() {
         controls.setText("Back to close · Menu for voice settings");
     }
@@ -376,14 +394,8 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         if (delay > 0) main.postDelayed(closeSoon, delay);
     }
     private void showSettings() {
-        cancelTurn();
-        getWindow().getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
-        status.setText("Gemini voice preview");
-        settings.removeAllViews();
-        TextView info = text("Audio and TV context go to Gemini through OpenRouter using your key.\nCommands use Android intents and media controls. No screen reading or automatic navigation.", 17, colors.onSurface);
-        info.setPadding(dp(16), dp(10), dp(16), dp(10));
-        settings.addView(info, new LinearLayout.LayoutParams(-1, -2));
-        settings.setVisibility(View.VISIBLE);
+        dismiss();
+        getContext().startActivity(new Intent(getContext(), TvControlActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     @Override public boolean onKeyDown(int key, KeyEvent event) {
