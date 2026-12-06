@@ -82,12 +82,29 @@ public class HomeActivity extends Activity {
     private static final PathInterpolator EMPHASIZED = new PathInterpolator(0.05f, 0.7f, 0.1f, 1f);
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService bg = java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "launcher-bg"));
     private final Map<String, Integer> seedCache = new ConcurrentHashMap<>();
     private final Map<Integer, Palette> paletteCache = new ConcurrentHashMap<>();
-    private final Map<Integer, Typeface> titleFonts = new HashMap<>();
-    private final Map<Integer, Typeface> fonts = new HashMap<>();
     private PackageManager pm;
     private Palette palette = Palette.of(Palette.DEFAULT_SEED);
+
+    private static final class TileData {
+        final String pkg;
+        final CharSequence label;
+        final Drawable banner;
+        final Drawable icon;
+        final Intent intent;
+        final String[] device;
+
+        TileData(String pkg, CharSequence label, Drawable banner, Drawable icon, Intent intent, String[] device) {
+            this.pkg = pkg;
+            this.label = label;
+            this.banner = banner;
+            this.icon = icon;
+            this.intent = intent;
+            this.device = device;
+        }
+    }
 
     private GradientDrawable backdrop;
     private CookieDrawable cookie;
@@ -114,6 +131,7 @@ public class HomeActivity extends Activity {
     private final Runnable prebuildApps = new Runnable() {
         @Override public void run() {
             if (!HomeActivity.this.showingApps) fillApps();
+            VoiceAssets.prepareAsync(getApplicationContext(), null);
         }
     };
     private GradientDrawable dockShape;
@@ -201,8 +219,8 @@ public class HomeActivity extends Activity {
     private boolean showingApps;
     private String appsKey = "";
     private String dockKey = "";
-    private ValueAnimator colorAnimator;
-    private final Map<Integer, Typeface> clockFonts = new HashMap<>();
+    private int dockGen, appsGen;
+    private ValueAnimator colorAnimator, morphAnimator, titleWeightAnimator;
 
     private boolean timeReceiverRegistered;
     private final android.content.BroadcastReceiver timeReceiver = new android.content.BroadcastReceiver() {
@@ -232,17 +250,7 @@ public class HomeActivity extends Activity {
 
     private Typeface clockFont(int weight) {
         int w = Math.round(weight / 10f) * 10;
-        Typeface t = clockFonts.get(w);
-        if (t == null) {
-            try {
-                t = new Typeface.Builder(getAssets(), "fonts/GoogleSansFlex.ttf")
-                        .setFontVariationSettings("'wght' " + w + ", 'opsz' 48, 'ROND' 0").build();
-            } catch (RuntimeException e) {
-                t = font(300);
-            }
-            clockFonts.put(w, t);
-        }
-        return t;
+        return Fonts.get(this, w, 48);
     }
 
     /** A new minute: the old time lifts away, the new one settles in with a short weight swell. */
@@ -271,7 +279,8 @@ public class HomeActivity extends Activity {
             } else if (!time.contentEquals(clock.getText())) {
                 changeClock(time);
             }
-            date.setText(ClockSync.formatDate(nowMs));
+            String dateStr = ClockSync.formatDate(nowMs);
+            if (!dateStr.contentEquals(date.getText())) date.setText(dateStr);
             handler.removeCallbacks(this);
             handler.postDelayed(this, 15_000);
         }
@@ -323,6 +332,8 @@ public class HomeActivity extends Activity {
         shape.removeCallbacks(drift);
         handler.removeCallbacks(prebuildApps);
         if (colorAnimator != null) colorAnimator.end();
+        if (morphAnimator != null) morphAnimator.end();
+        if (titleWeightAnimator != null) titleWeightAnimator.end();
         nav.stopAnimations();
         handler.removeCallbacks(settle);
         // The media session stays watched (it only updates fields, never views) so the card remembers what played
@@ -334,12 +345,21 @@ public class HomeActivity extends Activity {
         hideLoader();
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (!showingApps && level >= TRIM_MEMORY_BACKGROUND && appsGrid != null && appsGrid.getChildCount() > 0) {
+            appsGrid.removeAllViews();
+            appsKey = "";
+        }
+    }
+
     @Override protected void onDestroy() {
         if (pendingResume != null) pendingResume.cancel();
         if (liveHome.get() == this) liveHome.clear();
         stopNowPlaying();
         handler.removeCallbacks(expire);
         handler.removeCallbacks(checkResumed);
+        bg.shutdownNow();
         super.onDestroy();
     }
 
@@ -368,15 +388,16 @@ public class HomeActivity extends Activity {
         backdrop = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{palette.surfaceBright, palette.surface});
         root.setBackground(backdrop);
 
-        // One Expressive "cookie" shape behind everything, drifting slowly and turning a little more when focus
-        // moves. It sits on its own GPU layer, so each step only moves the layer; nothing is redrawn.
+        // One Expressive "cookie" shape behind everything, drawn at 280 dp and scaled 2x so its GPU layer uses 75% less RAM.
         cookie = new CookieDrawable(palette.primaryContainer, 9, 0.08f);
         ImageView big = new ImageView(this);
         big.setImageDrawable(cookie);
         big.setAlpha(0.55f);
+        big.setScaleX(2f);
+        big.setScaleY(2f);
         big.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-        FrameLayout.LayoutParams bigLp = new FrameLayout.LayoutParams(dp(560), dp(560), Gravity.END | Gravity.TOP);
-        bigLp.setMargins(0, -dp(150), -dp(120), 0);
+        FrameLayout.LayoutParams bigLp = new FrameLayout.LayoutParams(dp(280), dp(280), Gravity.END | Gravity.TOP);
+        bigLp.setMargins(0, -dp(10), dp(20), 0);
         root.addView(big, bigLp);
         shape = big;
 
@@ -498,7 +519,7 @@ public class HomeActivity extends Activity {
             "com.google.android.katniss", "com.android.vending", "com.android.systemui"));
 
     /** The dock: hybrid of on-device UsageStats (last 14 days) and local launch history, topped up from installed apps. */
-    private List<String> dockApps() {
+    private List<String> dockApps(Map<String, String[]> devicesOut) {
         List<String> out = new ArrayList<>();
         // Screensaver apps rack up "use" while the screensaver runs: they never count toward the dock.
         java.util.Set<String> screensavers = new java.util.HashSet<>();
@@ -549,7 +570,7 @@ public class HomeActivity extends Activity {
 
         // HDMI devices that name themselves (CEC), e.g. "PlayStation 5", take the TV input app's place.
         String inputApp = inputApp();
-        List<String> devices = cecDevices();
+        List<String> devices = cecDevices(devicesOut);
         int at = inputApp == null ? -1 : out.indexOf(inputApp);
         if (at >= 0 && !devices.isEmpty()) {
             out.remove(at);
@@ -595,12 +616,8 @@ public class HomeActivity extends Activity {
         return out;
     }
 
-    /** CEC-named HDMI devices: dock key "input:<id>" -> {label, parent input id}. */
-    private final Map<String, String[]> inputDevices = new HashMap<>();
-
-    private List<String> cecDevices() {
+    private List<String> cecDevices(Map<String, String[]> outDevices) {
         List<String> keys = new ArrayList<>();
-        inputDevices.clear();
         try {
             android.media.tv.TvInputManager tim = getSystemService(android.media.tv.TvInputManager.class);
             if (tim == null) return keys;
@@ -609,7 +626,7 @@ public class HomeActivity extends Activity {
                 CharSequence label = in.loadLabel(this);
                 if (label == null || label.length() == 0) continue;
                 String key = "input:" + in.getId();
-                inputDevices.put(key, new String[]{label.toString(), in.getParentId()});
+                outDevices.put(key, new String[]{label.toString(), in.getParentId()});
                 // Consoles first.
                 if (isConsole(label.toString())) keys.add(0, key); else keys.add(key);
             }
@@ -654,8 +671,8 @@ public class HomeActivity extends Activity {
         return new android.graphics.drawable.BitmapDrawable(getResources(), b);
     }
 
-    private Intent dockIntent(String key) {
-        String[] dev = inputDevices.get(key);
+    private Intent dockIntent(String key, Map<String, String[]> devices) {
+        String[] dev = devices.get(key);
         if (dev != null) return new Intent(Intent.ACTION_VIEW, android.media.tv.TvContract.buildChannelUriForPassthroughInput(dev[1]));
         return launchIntent(key);
     }
@@ -668,90 +685,10 @@ public class HomeActivity extends Activity {
         }
     }
 
-    private void fillDock() {
-        List<String> present = dockApps();
-        // Kept between visits; rebuild only when the dock's order or an HDMI device's name changes.
-        StringBuilder names = new StringBuilder();
-        for (String p : present) {
-            String[] dev = inputDevices.get(p);
-            if (dev != null) names.append('|').append(dev[0]);
-        }
-        String key = TextUtils.join(",", present) + names;
-        if (key.equals(dockKey) && dock.getChildCount() > 0) {
-            if (!showingApps) dock.getChildAt(0).requestFocus();
-            return;
-        }
-        dockKey = key;
-        dock.removeAllViews();
-        dockBadges.clear();
-        deviceDots.clear();
-        warmPalettes(present);
-        int n = Math.max(1, present.size());
-        float screenDp = getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density;
-        float inner = screenDp - 2 * (SIDE + DOCK_PAD + SCROLL_PAD) - (n - 1) * GAP - n * 2 * RING;
-        int tileDp = (int) Math.max(96, Math.min(220, inner / n));
-        int i = 0;
-        for (String pkg : present) {
-            Intent intent = dockIntent(pkg);
-            View tile = tile(pkg, intent, tileDp, true);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) lp.setMarginStart(dp(GAP));
-            dock.addView(tile, lp);
-            arrive(tile, i++);
-        }
-        if (!showingApps && dock.getChildCount() > 0) dock.getChildAt(0).requestFocus();
-        updateBadges();
-    }
-
-    private void fillApps() {
-        Set<String> seen = new LinkedHashSet<>();
-        List<ResolveInfo> found = new ArrayList<>();
-        for (String category : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
-            for (ResolveInfo info : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(category), 0)) {
-                String pkg = info.activityInfo.packageName;
-                if (pkg.equals(getPackageName()) || !seen.add(pkg)) continue;
-                found.add(info);
-            }
-        }
-        // The grid is kept between visits; rebuild only when the set of installed apps changed.
-        String key = TextUtils.join(",", seen);
-        if (key.equals(appsKey) && appsGrid.getChildCount() > 0) return;
-        appsKey = key;
-        appsGrid.removeAllViews();
-        // Read each label once (loading a label is slow), then sort.
-        Map<ResolveInfo, String> labels = new HashMap<>();
-        for (ResolveInfo info : found) labels.put(info, String.valueOf(info.loadLabel(pm)));
-        Collections.sort(found, (a, b) -> labels.get(a).compareToIgnoreCase(labels.get(b)));
-        // Five columns that exactly fill the width between the side margins (tile + focus-ring room + gaps).
-        int cols = appsGrid.getColumnCount();
-        float screenDp = getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density;
-        float inner = screenDp - 2 * SIDE - cols * (2 * RING + 2 * APP_MARGIN);
-        int tileDp = (int) Math.min(170, inner / cols);
-        for (ResolveInfo info : found) {
-            String pkg = info.activityInfo.packageName;
-            Intent intent = launchIntent(pkg);
-            if (intent == null) continue;
-            View tile = tile(pkg, intent, tileDp, false);
-            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-            lp.setMargins(dp(APP_MARGIN), dp(10), dp(APP_MARGIN), dp(16));
-            appsGrid.addView(tile, lp);
-        }
-    }
-
-    /** A 16:9 card: the app's TV banner, or its icon on a tonal card, with the name underneath. */
-    private View tile(String pkg, Intent intent, int widthDp, boolean inDock) {
-        int w = dp(widthDp);
-        int h = w * 9 / 16;
-        int radius = dp(Focus.MEDIA);
-        LinearLayout holder = new LinearLayout(this);
-        holder.setOrientation(LinearLayout.VERTICAL);
-        holder.setClipChildren(false);
-        holder.setGravity(Gravity.CENTER_HORIZONTAL);
-
+    private TileData loadTileData(String pkg, Intent intent, String[] device) {
         CharSequence name = pkg;
         Drawable banner = null;
         Drawable icon = null;
-        String[] device = inputDevices.get(pkg);
         if (device != null) {
             name = device[0];
             banner = inputBanner(device[0]);
@@ -762,8 +699,129 @@ public class HomeActivity extends Activity {
             if (banner == null) icon = pm.getApplicationIcon(ai);
         } catch (PackageManager.NameNotFoundException ignored) {
         }
-        final CharSequence label = name;
+        Drawable art = banner != null ? banner : icon;
+        if (!seedCache.containsKey(pkg) && art != null) {
+            int seed = Palette.seedFrom(art);
+            seedCache.put(pkg, seed);
+            if (!paletteCache.containsKey(seed)) paletteCache.put(seed, Palette.of(seed));
+        }
+        return new TileData(pkg, name, banner, icon, intent, device);
+    }
+
+    private void fillDock() {
+        if (!showingApps && dock.getChildCount() > 0 && getCurrentFocus() == null) {
+            dock.getChildAt(0).requestFocus();
+        }
+        final int gen = ++dockGen;
+        bg.execute(() -> {
+            Map<String, String[]> devices = new HashMap<>();
+            List<String> present = dockApps(devices);
+            StringBuilder names = new StringBuilder();
+            for (String p : present) {
+                String[] dev = devices.get(p);
+                if (dev != null) names.append('|').append(dev[0]);
+            }
+            final String key = TextUtils.join(",", present) + names;
+            if (key.equals(dockKey)) {
+                runOnUiThread(() -> {
+                    if (gen != dockGen || isFinishing() || isDestroyed()) return;
+                    if (!showingApps && dock.getChildCount() > 0 && getCurrentFocus() == null) {
+                        dock.getChildAt(0).requestFocus();
+                    }
+                });
+                return;
+            }
+            List<TileData> items = new ArrayList<>(present.size());
+            for (String pkg : present) {
+                items.add(loadTileData(pkg, dockIntent(pkg, devices), devices.get(pkg)));
+            }
+            runOnUiThread(() -> {
+                if (gen != dockGen || isFinishing() || isDestroyed()) return;
+                if (key.equals(dockKey) && dock.getChildCount() > 0) return;
+                dockKey = key;
+                dock.removeAllViews();
+                dockBadges.clear();
+                deviceDots.clear();
+                int n = Math.max(1, items.size());
+                float screenDp = getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density;
+                float inner = screenDp - 2 * (SIDE + DOCK_PAD + SCROLL_PAD) - (n - 1) * GAP - n * 2 * RING;
+                int tileDp = (int) Math.max(96, Math.min(220, inner / n));
+                int i = 0;
+                for (TileData item : items) {
+                    View tile = tile(item, tileDp, true);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0) lp.setMarginStart(dp(GAP));
+                    dock.addView(tile, lp);
+                    arrive(tile, i++);
+                }
+                if (!showingApps && dock.getChildCount() > 0) dock.getChildAt(0).requestFocus();
+                updateBadges();
+            });
+        });
+    }
+
+    private void fillApps() {
+        final int gen = ++appsGen;
+        bg.execute(() -> {
+            Set<String> seen = new LinkedHashSet<>();
+            List<ResolveInfo> found = new ArrayList<>();
+            for (String category : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+                for (ResolveInfo info : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(category), 0)) {
+                    String pkg = info.activityInfo.packageName;
+                    if (pkg.equals(getPackageName()) || !seen.add(pkg)) continue;
+                    found.add(info);
+                }
+            }
+            final String key = TextUtils.join(",", seen);
+            if (key.equals(appsKey)) return;
+            Map<ResolveInfo, String> labels = new HashMap<>();
+            for (ResolveInfo info : found) labels.put(info, String.valueOf(info.loadLabel(pm)));
+            Collections.sort(found, (a, b) -> labels.get(a).compareToIgnoreCase(labels.get(b)));
+            List<TileData> items = new ArrayList<>(found.size());
+            for (ResolveInfo info : found) {
+                String pkg = info.activityInfo.packageName;
+                Intent intent = launchIntent(pkg);
+                if (intent == null) continue;
+                items.add(loadTileData(pkg, intent, null));
+            }
+            runOnUiThread(() -> {
+                if (gen != appsGen || isFinishing() || isDestroyed()) return;
+                if (key.equals(appsKey) && appsGrid.getChildCount() > 0) return;
+                appsKey = key;
+                appsGrid.removeAllViews();
+                int cols = appsGrid.getColumnCount();
+                float screenDp = getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density;
+                float inner = screenDp - 2 * SIDE - cols * (2 * RING + 2 * APP_MARGIN);
+                int tileDp = (int) Math.min(170, inner / cols);
+                for (TileData item : items) {
+                    View tile = tile(item, tileDp, false);
+                    GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+                    lp.setMargins(dp(APP_MARGIN), dp(10), dp(APP_MARGIN), dp(16));
+                    appsGrid.addView(tile, lp);
+                }
+                if (showingApps && appsGrid.getChildCount() > 0 && getCurrentFocus() == null) {
+                    appsGrid.getChildAt(0).requestFocus();
+                }
+            });
+        });
+    }
+
+    /** A 16:9 card: the app's TV banner, or its icon on a tonal card, with the name underneath. */
+    private View tile(TileData data, int widthDp, boolean inDock) {
+        final String pkg = data.pkg;
+        final Intent intent = data.intent;
+        final String[] device = data.device;
+        final CharSequence label = data.label;
+        final Drawable banner = data.banner;
+        final Drawable icon = data.icon;
         final Drawable art = banner != null ? banner : icon;
+        int w = dp(widthDp);
+        int h = w * 9 / 16;
+        int radius = dp(Focus.MEDIA);
+        LinearLayout holder = new LinearLayout(this);
+        holder.setOrientation(LinearLayout.VERTICAL);
+        holder.setClipChildren(false);
+        holder.setGravity(Gravity.CENTER_HORIZONTAL);
 
         FrameLayout card = new FrameLayout(this);
         card.setFocusable(true);
@@ -811,6 +869,8 @@ public class HomeActivity extends Activity {
         caption.setPadding(0, dp(10), 0, 0);
         caption.setAlpha(inDock ? 0f : 0.85f);
 
+        final ObjectAnimator[] cornerAnim = new ObjectAnimator[1];
+        final ValueAnimator[] ringAnim = new ValueAnimator[1];
         card.setOnFocusChangeListener((v, focused) -> {
             float scale = focused ? 1.10f : 1f;
             ringFrame.animate().scaleX(scale).scaleY(scale)
@@ -820,12 +880,13 @@ public class HomeActivity extends Activity {
             card.setOutlineAmbientShadowColor(palette.primary);
             card.animate().translationZ(focused ? dp(14) : 0)
                     .setInterpolator(Motion.FAST_EFFECTS).setDuration(Motion.DEFAULT_EFFECTS_MS).start();
-            ObjectAnimator corners = ObjectAnimator.ofFloat(cardShape, "cornerRadius", cardShape.getCornerRadius(), focused ? radius * 0.62f : radius)
+            if (cornerAnim[0] != null) cornerAnim[0].cancel();
+            cornerAnim[0] = ObjectAnimator.ofFloat(cardShape, "cornerRadius", cardShape.getCornerRadius(), focused ? radius * 0.62f : radius)
                     .setDuration(Motion.FAST_SPATIAL_MS);
-            corners.setInterpolator(Motion.FAST_SPATIAL);
-            corners.start();
+            cornerAnim[0].setInterpolator(Motion.FAST_SPATIAL);
+            cornerAnim[0].start();
             ring.setCornerRadius((focused ? radius * 0.62f : radius) + dp(RING));
-            fadeRing(ring, focused);
+            fadeRing(ring, ringAnim, focused);
             if (inDock) shiftNeighbors(holder, focused);
             caption.animate().cancel();
             if (inDock && focused) {
@@ -887,11 +948,13 @@ public class HomeActivity extends Activity {
     }
 
     /** The focus ring fades in (fast effects) in the palette's focus color instead of snapping on. */
-    private void fadeRing(GradientDrawable ring, boolean focused) {
+    private void fadeRing(GradientDrawable ring, ValueAnimator[] slot, boolean focused) {
+        if (slot[0] != null) slot[0].cancel();
         int color = palette.inverseSurface;
         ValueAnimator a = ValueAnimator.ofInt(focused ? 0 : 255, focused ? 255 : 0).setDuration(Motion.FAST_EFFECTS_MS);
         a.setInterpolator(Motion.FAST_EFFECTS);
         a.addUpdateListener(an -> ring.setStroke(dp(3), (color & 0x00FFFFFF) | ((int) an.getAnimatedValue() << 24)));
+        slot[0] = a;
         a.start();
     }
 
@@ -973,7 +1036,22 @@ public class HomeActivity extends Activity {
             animateTitleWeight();
         }
         morphShape(pkg);
-        retint(paletteFor(pkg, art));
+        Palette cached = cachedPalette(pkg);
+        if (cached != null) {
+            retint(cached);
+        } else {
+            bg.execute(() -> {
+                final Palette computed = paletteFor(pkg, art);
+                runOnUiThread(() -> {
+                    if (pkg.equals(pendingPkg) && !isFinishing() && !isDestroyed()) retint(computed);
+                });
+            });
+        }
+    }
+
+    private Palette cachedPalette(String pkg) {
+        Integer seed = seedCache.get(pkg);
+        return seed == null ? null : paletteCache.get(seed);
     }
 
     private Palette paletteFor(String pkg, Drawable art) {
@@ -990,44 +1068,17 @@ public class HomeActivity extends Activity {
         return p;
     }
 
-    /** Work out every favorite's colors on a background thread, so the first focus on each app costs nothing. */
-    private void warmPalettes(List<String> packages) {
-        new Thread(() -> {
-            for (String pkg : packages) {
-                if (seedCache.containsKey(pkg)) continue;
-                try {
-                    ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-                    Drawable art = pm.getApplicationBanner(ai);
-                    if (art == null) art = pm.getApplicationIcon(ai);
-                    int seed = Palette.seedFrom(art);
-                    seedCache.put(pkg, seed);
-                    if (!paletteCache.containsKey(seed)) paletteCache.put(seed, Palette.of(seed));
-                } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
-                }
-            }
-        }, "palette-warmup").start();
-    }
-
     /** Expressive type: the app name lands a little lighter and settles into its full weight. */
     private void animateTitleWeight() {
-        ValueAnimator a = ValueAnimator.ofInt(0, 6).setDuration(Motion.DEFAULT_SPATIAL_MS);
-        a.setInterpolator(Motion.DEFAULT_EFFECTS);
-        a.addUpdateListener(an -> focusTitle.setTypeface(titleFont(560 + 30 * (int) an.getAnimatedValue())));
-        a.start();
+        if (titleWeightAnimator != null) titleWeightAnimator.cancel();
+        titleWeightAnimator = ValueAnimator.ofInt(0, 6).setDuration(Motion.DEFAULT_SPATIAL_MS);
+        titleWeightAnimator.setInterpolator(Motion.DEFAULT_EFFECTS);
+        titleWeightAnimator.addUpdateListener(an -> focusTitle.setTypeface(titleFont(560 + 30 * (int) an.getAnimatedValue())));
+        titleWeightAnimator.start();
     }
 
     private Typeface titleFont(int weight) {
-        Typeface t = titleFonts.get(weight);
-        if (t == null) {
-            try {
-                t = new Typeface.Builder(getAssets(), "fonts/GoogleSansFlex.ttf")
-                        .setFontVariationSettings("'wght' " + weight + ", 'opsz' 48, 'ROND' 0").build();
-            } catch (RuntimeException e) {
-                t = font(820);
-            }
-            titleFonts.put(weight, t);
-        }
-        return t;
+        return Fonts.get(this, weight, 48);
     }
 
     /** Each app gets its own Expressive shape; moving between apps morphs one outline into the next. */
@@ -1039,10 +1090,11 @@ public class HomeActivity extends Activity {
         float[] sharp = {1f, 1f, 0.55f, 0.65f, 1f, 2.4f, 1f, 1f, 1f};
         int k = Math.abs(pkg.hashCode()) % lobes.length;
         cookie.morphTo(lobes[k], depths[k], sharp[k]);
-        ValueAnimator a = ValueAnimator.ofFloat(0f, 1f).setDuration(Motion.DEFAULT_SPATIAL_MS);
-        a.setInterpolator(Motion.DEFAULT_SPATIAL);
-        a.addUpdateListener(an -> cookie.setProgress((float) an.getAnimatedValue()));
-        a.start();
+        if (morphAnimator != null) morphAnimator.cancel();
+        morphAnimator = ValueAnimator.ofFloat(0f, 1f).setDuration(Motion.DEFAULT_SPATIAL_MS);
+        morphAnimator.setInterpolator(Motion.DEFAULT_SPATIAL);
+        morphAnimator.addUpdateListener(an -> cookie.setProgress((float) an.getAnimatedValue()));
+        morphAnimator.start();
     }
 
     /** Cross-fade every tinted surface from the current palette to the next. */
@@ -1587,19 +1639,7 @@ public class HomeActivity extends Activity {
     /** Google Sans Flex at a given weight, standard terminals (axes 'wght', 'opsz'; 'ROND' 0); falls back to sans-serif. */
     private Typeface font(int requested) {
         int weight = requested <= 400 ? 300 : requested <= 650 ? 560 : requested <= 790 ? 760 : 820;
-        Typeface t = fonts.get(weight);
-        if (t == null) {
-            try {
-                t = new Typeface.Builder(getAssets(), "fonts/GoogleSansFlex.ttf")
-                        .setFontVariationSettings("'wght' " + weight + ", 'opsz' 24, 'ROND' 0")
-                        .build();
-            } catch (RuntimeException e) {
-                t = null;
-            }
-            if (t == null) t = Typeface.create("sans-serif", weight >= 600 ? Typeface.BOLD : Typeface.NORMAL);
-            fonts.put(weight, t);
-        }
-        return t;
+        return Fonts.get(this, weight, 24);
     }
 
     private TextView text(CharSequence value, float sp, int color, int weight) {

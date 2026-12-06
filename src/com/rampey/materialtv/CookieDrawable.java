@@ -13,7 +13,7 @@ import android.graphics.drawable.Drawable;
  * It can morph from one shape to another by blending their outlines point by point.
  */
 final class CookieDrawable extends Drawable {
-    private static final int STEPS = 240;
+    private static final int STEPS = 120;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path path = new Path();
     private int fromLobes, toLobes;

@@ -153,12 +153,12 @@ public class Screensaver extends DreamService {
 
         block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
-        clock = text(160, scene.onColor, "'wght' 300, 'opsz' 48, 'ROND' 0");
+        clock = text(160, scene.onColor, 300, 48);
         clock.setIncludeFontPadding(false);
         clock.setLetterSpacing(-0.01f);
-        date = text(30, scene.mutedColor, "'wght' 560, 'opsz' 24, 'ROND' 0");
+        date = text(30, scene.mutedColor, 560, 24);
         date.setPadding(dp(6), dp(4), 0, 0);
-        song = text(22, scene.accentColor, "'wght' 560, 'opsz' 24, 'ROND' 0");
+        song = text(22, scene.accentColor, 560, 24);
         song.setPadding(dp(6), dp(18), 0, 0);
         song.setSingleLine(true);
         song.setMaxWidth(dp(560));
@@ -227,14 +227,11 @@ public class Screensaver extends DreamService {
         song.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private TextView text(float sp, int color, String axes) {
+    private TextView text(float sp, int color, int weight, int opsz) {
         TextView t = new TextView(this);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setTextColor(color);
-        try {
-            t.setTypeface(new Typeface.Builder(getAssets(), "fonts/GoogleSansFlex.ttf").setFontVariationSettings(axes).build());
-        } catch (RuntimeException ignored) {
-        }
+        t.setTypeface(Fonts.get(this, weight, opsz));
         return t;
     }
 

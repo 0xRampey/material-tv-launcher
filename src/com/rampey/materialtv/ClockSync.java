@@ -30,6 +30,11 @@ final class ClockSync {
     private static final String KEY_BOOT = "boot_count";
 
     private static long lastSavedElapsed = -SAVE_INTERVAL_MS;
+    private static int cachedBootCount = Integer.MIN_VALUE;
+    private static String lastTimePattern = "";
+    private static Locale lastLocale;
+    private static SimpleDateFormat timeFmt;
+    private static SimpleDateFormat dateFmt;
 
     private ClockSync() {
     }
@@ -72,13 +77,25 @@ final class ClockSync {
         return cal;
     }
 
-    static String formatTime(Context context, long millis) {
+    static synchronized String formatTime(Context context, long millis) {
         String pattern = context != null && DateFormat.is24HourFormat(context) ? "H:mm" : "h:mm";
-        return new SimpleDateFormat(pattern, Locale.getDefault()).format(new Date(millis));
+        Locale loc = Locale.getDefault();
+        if (timeFmt == null || !pattern.equals(lastTimePattern) || !loc.equals(lastLocale)) {
+            lastTimePattern = pattern;
+            lastLocale = loc;
+            timeFmt = new SimpleDateFormat(pattern, loc);
+            dateFmt = new SimpleDateFormat("EEEE, MMMM d", loc);
+        }
+        return timeFmt.format(new Date(millis));
     }
 
-    static String formatDate(long millis) {
-        return new SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(new Date(millis));
+    static synchronized String formatDate(long millis) {
+        Locale loc = Locale.getDefault();
+        if (dateFmt == null || !loc.equals(lastLocale)) {
+            lastLocale = loc;
+            dateFmt = new SimpleDateFormat("EEEE, MMMM d", loc);
+        }
+        return dateFmt.format(new Date(millis));
     }
 
     static IntentFilter timeChangeFilter() {
@@ -100,9 +117,11 @@ final class ClockSync {
     }
 
     private static int bootCount(Context context) {
+        if (cachedBootCount != Integer.MIN_VALUE) return cachedBootCount;
         if (context == null) return -1;
         try {
-            return Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+            cachedBootCount = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+            return cachedBootCount;
         } catch (RuntimeException ignored) {
             return -1;
         }
