@@ -27,7 +27,7 @@ final class OfflineHearing {
     private static synchronized void release() { replays--; }
 
     static long quietAfterVad(boolean remote) { return remote ? 200 : 1000; }
-    static int postPadSamples(boolean remote) { return remote ? RATE * 120 / 1000 : RATE / 2; }
+    static int postPadSamples(boolean remote) { return remote ? RATE * 340 / 1000 : RATE / 2; }
 
     /** A completed segment excludes Silero's silence hold; isSpeechDetected() includes that hold.
      * Only timestamps are retained. Unsupported segment APIs leave the existing bounds in use. */

@@ -16,7 +16,7 @@ import android.view.View;
  * Drawn on display frames, only while on screen.
  */
 final class VoiceOrb extends View {
-    static final int IDLE = 0, LISTENING = 1, THINKING = 2, WARMING = 3;
+    static final int IDLE = 0, LISTENING = 1, THINKING = 2, WARMING = 3, SPEAKING = 4;
 
     private final Paint blob = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -49,7 +49,7 @@ final class VoiceOrb extends View {
             oldLobes = lobes;
             oldDepth = depth;
             morph = 0f;
-            lobes = m == THINKING ? 5 : m == LISTENING || m == WARMING ? 6 : 4;
+            lobes = m == THINKING ? 5 : m == LISTENING || m == WARMING ? 6 : m == SPEAKING ? 8 : 4;
         }
         mode = m;
         if (m != LISTENING) target = 0f;
@@ -73,11 +73,12 @@ final class VoiceOrb extends View {
         last = now;
         // Ease toward the target (fast up, slower down) so the edge follows the voice without jitter.
         level += (target - level) * Math.min(1f, dt * (target > level ? 18f : 6f));
-        float wantDepth = mode == THINKING ? 0.045f : mode == WARMING ? 0.02f : mode == LISTENING ? 0.025f + level * 0.035f : 0.04f;
+        float wantDepth = mode == THINKING ? 0.045f : mode == WARMING ? 0.02f : mode == LISTENING ? 0.025f + level * 0.035f : mode == SPEAKING ? 0.035f : 0.04f;
         depth += (wantDepth - depth) * Math.min(1f, dt * 6f);
         morph += (1f - morph) * Math.min(1f, dt * 5f);
-        phase += dt * (mode == THINKING ? 2.4f : mode == WARMING ? 0.15f : mode == LISTENING ? 0.5f + level * 1.5f : 0.25f);
-        float wantHalo = 1f + (mode == LISTENING ? 0.06f + level * 0.22f : mode == THINKING ? 0.10f : mode == WARMING ? -0.06f : 0f);
+        phase += dt * (mode == THINKING ? 2.4f : mode == WARMING ? 0.15f : mode == LISTENING ? 0.5f + level * 1.5f : mode == SPEAKING ? 0.85f : 0.25f);
+        float pulse = mode == SPEAKING ? (0.06f + 0.05f * (float) Math.sin((now - born) / 1e9f * 6.5f)) : 0f;
+        float wantHalo = 1f + (mode == LISTENING ? 0.06f + level * 0.22f : mode == THINKING ? 0.10f : mode == SPEAKING ? pulse : mode == WARMING ? -0.06f : 0f);
         haloScale += (wantHalo - haloScale) * Math.min(1f, dt * 8f);
 
         float cx = getWidth() / 2f, cy = getHeight() / 2f;
@@ -115,6 +116,9 @@ final class VoiceOrb extends View {
             if (mode == LISTENING) {
                 float wiggle = 0.7f + 0.3f * (float) Math.sin(secs * 7f + i * 1.9f);
                 want = BAR_SHAPE[i] * (0.55f + 0.45f * level * wiggle);
+            } else if (mode == SPEAKING) {
+                float cadence = 0.5f + 0.5f * (float) Math.sin(secs * 9.5f + i * 1.4f);
+                want = BAR_SHAPE[i] * (0.45f + 0.55f * cadence);
             } else if (mode == THINKING) {
                 want = 0.45f + 0.35f * (0.5f + 0.5f * (float) Math.sin(secs * 5f - i * 1.1f));
             } else {

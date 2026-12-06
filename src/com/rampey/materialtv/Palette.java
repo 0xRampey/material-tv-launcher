@@ -64,7 +64,7 @@ final class Palette {
         Drawable.ConstantState state = art.getConstantState();
         Drawable copy = state != null ? state.newDrawable().mutate() : null;
         if (copy == null) return DEFAULT_SEED;
-        int w = 64, h = 36;
+        int w = 32, h = 18;
         Bitmap small = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         copy.setBounds(0, 0, w, h);
         copy.draw(new Canvas(small));

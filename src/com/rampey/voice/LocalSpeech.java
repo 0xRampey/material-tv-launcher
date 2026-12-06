@@ -90,7 +90,7 @@ final class LocalSpeech {
                     .setSileroVadModelConfig(com.k2fsa.sherpa.onnx.SileroVadModelConfig.builder()
                             .setModel(m.getPath())
                             .setThreshold(0.35f)            // soft voices from across the room
-                            .setMinSilenceDuration(0.6f)    // a pause shorter than this is still "talking"
+                            .setMinSilenceDuration(0.45f)   // faster end-of-utterance without cutting pauses
                             .setMinSpeechDuration(0.15f)
                             .setWindowSize(512)
                             .setMaxSpeechDuration(15f)
@@ -205,7 +205,7 @@ final class LocalSpeech {
                 }
                 OfflineModelConfig model = b
                         .setTokens(new File(dir, "tokens.txt").getPath())
-                        .setNumThreads(4)
+                        .setNumThreads(2)
                         .setProvider("cpu")
                         .setDebug(false)
                         .build();

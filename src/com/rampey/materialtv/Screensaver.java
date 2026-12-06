@@ -45,7 +45,21 @@ public class Screensaver extends DreamService {
     private long seed;
     private long last;
     private boolean running;
-    private int minuteShift;
+    private boolean timeReceiverRegistered;
+    private int minuteShift = -1;
+
+    private final android.content.BroadcastReceiver timeReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, android.content.Intent intent) {
+            handler.removeCallbacks(tick);
+            handler.post(tick);
+            String action = intent == null ? null : intent.getAction();
+            if (android.content.Intent.ACTION_TIME_CHANGED.equals(action)
+                    || android.content.Intent.ACTION_TIMEZONE_CHANGED.equals(action)) {
+                handler.removeCallbacks(shift);
+                handler.post(shift);
+            }
+        }
+    };
 
     private final Runnable drift = new Runnable() {
         @Override public void run() {
@@ -61,19 +75,21 @@ public class Screensaver extends DreamService {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            Date d = new Date();
-            clock.setText(new SimpleDateFormat("h:mm", Locale.getDefault()).format(d));
-            date.setText(new SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(d));
+            long nowMs = ClockSync.nowMillis(Screensaver.this);
+            clock.setText(ClockSync.formatTime(Screensaver.this, nowMs));
+            date.setText(ClockSync.formatDate(nowMs));
             updateSong();
             // Move the clock block slightly each minute (no fixed pixels on the panel for hours).
-            int m = (int) (System.currentTimeMillis() / 60_000L);
+            long elapsed = SystemClock.elapsedRealtime();
+            int m = (int) (elapsed / 60_000L);
             if (m != minuteShift) {
                 minuteShift = m;
                 float dx = dp(((m * 37) % 61) - 30), dy = dp(((m * 53) % 41) - 20);
                 block.animate().translationX(dx).translationY(dy).setDuration(2400)
                         .setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f)).start();
             }
-            handler.postDelayed(this, 1000 - (System.currentTimeMillis() % 1000) + 5);
+            handler.removeCallbacks(this);
+            handler.postDelayed(this, 1000 - (elapsed % 1000) + 5);
         }
     };
 
@@ -89,6 +105,7 @@ public class Screensaver extends DreamService {
             next.animate().alpha(1f).setDuration(2400).setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f))
                     .withEndAction(() -> root.removeView(old)).start();
             recolorText(next);
+            handler.removeCallbacks(this);
             handler.postDelayed(this, PALETTE_EVERY);
         }
     };
@@ -97,8 +114,9 @@ public class Screensaver extends DreamService {
         super.onAttachedToWindow();
         setInteractive(false);
         setFullscreen(true);
-        hue = (System.currentTimeMillis() / 1000L) % 360;
-        seed = System.currentTimeMillis();
+        long now = ClockSync.nowMillis(this);
+        hue = Math.floorMod(now / 1000L, 360);
+        seed = now ^ SystemClock.elapsedRealtime();
         setContentView(build());
     }
 
@@ -106,6 +124,10 @@ public class Screensaver extends DreamService {
         super.onDreamingStarted();
         running = true;
         last = 0;
+        if (!timeReceiverRegistered) {
+            ClockSync.registerTimeReceiver(this, timeReceiver);
+            timeReceiverRegistered = true;
+        }
         root.postOnAnimation(drift);
         handler.post(tick);
         handler.postDelayed(shift, PALETTE_EVERY);
@@ -113,6 +135,10 @@ public class Screensaver extends DreamService {
 
     @Override public void onDreamingStopped() {
         running = false;
+        if (timeReceiverRegistered) {
+            try { unregisterReceiver(timeReceiver); } catch (IllegalArgumentException ignored) { }
+            timeReceiverRegistered = false;
+        }
         handler.removeCallbacksAndMessages(null);
         root.removeCallbacks(drift);
         super.onDreamingStopped();
@@ -127,12 +153,12 @@ public class Screensaver extends DreamService {
 
         block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
-        clock = text(160, scene.onColor, "'wght' 300, 'opsz' 48, 'ROND' 0");
+        clock = text(160, scene.onColor, 300, 48);
         clock.setIncludeFontPadding(false);
         clock.setLetterSpacing(-0.01f);
-        date = text(30, scene.mutedColor, "'wght' 560, 'opsz' 24, 'ROND' 0");
+        date = text(30, scene.mutedColor, 560, 24);
         date.setPadding(dp(6), dp(4), 0, 0);
-        song = text(22, scene.accentColor, "'wght' 560, 'opsz' 24, 'ROND' 0");
+        song = text(22, scene.accentColor, 560, 24);
         song.setPadding(dp(6), dp(18), 0, 0);
         song.setSingleLine(true);
         song.setMaxWidth(dp(560));
@@ -153,7 +179,7 @@ public class Screensaver extends DreamService {
 
     /** A new wallpaper for the current time of day, with a little randomness in hue. */
     private ShapeScene sceneForNow() {
-        java.util.Calendar cal = java.util.Calendar.getInstance();
+        java.util.Calendar cal = ClockSync.calendar(this);
         double h = cal.get(java.util.Calendar.HOUR_OF_DAY) + cal.get(java.util.Calendar.MINUTE) / 60.0;
         int i = 0;
         while (i < SKY.length - 2 && h >= SKY[i + 1][0]) i++;
@@ -201,14 +227,11 @@ public class Screensaver extends DreamService {
         song.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private TextView text(float sp, int color, String axes) {
+    private TextView text(float sp, int color, int weight, int opsz) {
         TextView t = new TextView(this);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setTextColor(color);
-        try {
-            t.setTypeface(new Typeface.Builder(getAssets(), "fonts/GoogleSansFlex.ttf").setFontVariationSettings(axes).build());
-        } catch (RuntimeException ignored) {
-        }
+        t.setTypeface(Fonts.get(this, weight, opsz));
         return t;
     }
 

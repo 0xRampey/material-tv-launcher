@@ -47,6 +47,45 @@ final class AssistantSetup {
             throw error;
         }
     }
+    static String savedModel(Context context) {
+        File dir = context.getExternalFilesDir(null);
+        if (dir == null) return "";
+        try {
+            String value = new String(Files.readAllBytes(new File(dir, "openrouter_model").toPath()), StandardCharsets.UTF_8).trim();
+            return validModel(value) ? value : "";
+        } catch (Exception unavailable) {
+            return "";
+        }
+    }
+    static boolean validModel(String value) {
+        if (value == null) return true;
+        String model = value.trim();
+        if (model.isEmpty()) return true;
+        if (model.length() > 160 || !model.contains("/")) return false;
+        for (int i = 0; i < model.length(); i++) if (model.charAt(i) < 33 || model.charAt(i) > 126) return false;
+        return true;
+    }
+    static void saveModel(Context context, String value) throws Exception {
+        File dir = context.getExternalFilesDir(null);
+        if (dir == null) throw new IllegalStateException("TV storage is unavailable");
+        File target = new File(dir, "openrouter_model");
+        String model = value == null ? "" : value.trim();
+        if (model.isEmpty()) {
+            if (target.exists()) target.delete();
+            return;
+        }
+        if (!validModel(model)) throw new IllegalArgumentException("Enter a valid OpenRouter model slug (e.g. openrouter/free)");
+        AtomicFile file = new AtomicFile(target);
+        FileOutputStream stream = null;
+        try {
+            stream = file.startWrite();
+            stream.write(model.getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(stream);
+        } catch (Exception error) {
+            file.failWrite(stream);
+            throw error;
+        }
+    }
     static boolean selected(Context context) {
         return VoiceInteractionService.isActiveService(context, new ComponentName(context, AssistService.class));
     }

@@ -8,3 +8,9 @@ voice-deps/
 openrouter_key
 __pycache__/
 *.pyc
+
+# Local offline STT weights
+assets/voice/*.ort
+assets/voice/parakeet.onnx
+assets/voice/tokens.txt
+
