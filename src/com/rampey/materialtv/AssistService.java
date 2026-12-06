@@ -18,8 +18,8 @@ public class AssistService extends VoiceInteractionService {
     @Override public void onReady() {
         super.onReady();
         active = this;
-        getSharedPreferences("voice", MODE_PRIVATE).edit().putString("route", "cloud_audio").apply();
-        android.util.Log.i("MaterialTvVoice", "Gemini preview ready route=cloud_audio capture_only=true");
+        VoiceAssets.prepareAsync(this, null);
+        android.util.Log.i("MaterialTvVoice", "Gemini preview ready capture_only=true");
         setDisabledShowContext(VoiceInteractionSession.SHOW_WITH_ASSIST | VoiceInteractionSession.SHOW_WITH_SCREENSHOT);
     }
 }

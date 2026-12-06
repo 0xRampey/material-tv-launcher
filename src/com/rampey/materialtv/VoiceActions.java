@@ -58,7 +58,10 @@ final class VoiceActions {
     /** Snapshot before assistant audio focus pauses the current app; actions keep this request's media target. */
     JSONObject context(JSONArray recentAsks) {
         JSONObject out = new JSONObject();
-        put(out, "time", new SimpleDateFormat("EEE h:mm a", Locale.getDefault()).format(new Date()));
+        put(out, "assistant_name", "Veronica");
+        put(out, "time", new SimpleDateFormat("EEE h:mm a, MMM d", Locale.getDefault()).format(new Date()));
+        String savedLocation = VoiceLocation.savedLabel(app);
+        if (!savedLocation.isEmpty()) put(out, "location", savedLocation);
         packages.clear();
         inputs.clear();
         JSONArray apps = new JSONArray();
@@ -218,7 +221,7 @@ final class VoiceActions {
             JSONObject action = actions.optJSONObject(i);
             if (action == null) return fail("Couldn't read that TV action");
             String type = action.optString("type");
-            if (!java.util.Set.of("open", "content", "input", "media", "volume", "settings", "home").contains(type))
+            if (!java.util.Set.of("open", "content", "input", "media", "volume", "settings", "home", "location").contains(type))
                 return fail("That action isn't supported. Try an app or media command");
             opensApp |= type.equals("open") || type.equals("content");
             controlsMedia |= type.equals("media");
@@ -242,9 +245,10 @@ final class VoiceActions {
     private String runOne(JSONObject action) {
         switch (action.optString("type")) {
             case "content": {
-                String pkg = action.optString("package"), query = action.optString("query");
+                String pkg = resolvePackage(action.optString("package"));
+                String query = action.optString("query");
                 String mode = action.optString("mode");
-                if (!packages.contains(pkg)) return "Couldn't find that app";
+                if (pkg == null) return "Couldn't find that app";
                 if (!mode.equals("play") && !mode.equals("search")) return "Couldn't read that content request";
                 if (query.trim().isEmpty() || query.length() > 1000) return "What would you like to find?";
                 for (Intent intent : MediaIntents.candidates(pkg, query, mode.equals("play"))) {
@@ -259,8 +263,9 @@ final class VoiceActions {
                 return "That app doesn't expose a supported search or playback intent";
             }
             case "open": {
-                String pkg = action.optString("package"), uri = action.optString("uri");
-                if (!packages.contains(pkg) || app.getPackageName().equals(pkg)) return "Couldn't find that app";
+                String pkg = resolvePackage(action.optString("package"));
+                String uri = action.optString("uri");
+                if (pkg == null || app.getPackageName().equals(pkg)) return "Couldn't find that app";
                 Intent intent;
                 if (!uri.isEmpty()) {
                     Uri link = Uri.parse(uri);
@@ -326,8 +331,42 @@ final class VoiceActions {
                 start(new Intent(Intent.ACTION_MAIN).setClass(app, HomeActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
                 return null;
+            case "location":
+                // Handled on the background thread in VoiceStages.Brain before onPlan.
+                return null;
             default: return "Didn't recognize that TV action";
         }
+    }
+
+    private String resolvePackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        if (packages.contains(pkg)) return pkg;
+        String best = null;
+        int bestDist = 3;
+        for (String candidate : packages) {
+            if (Math.abs(candidate.length() - pkg.length()) > 2) continue;
+            int d = editDistance(pkg, candidate);
+            if (d < bestDist) {
+                bestDist = d;
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    private static int editDistance(String a, String b) {
+        int[] prev = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) prev[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int[] cur = new int[b.length() + 1];
+            cur[0] = i;
+            for (int j = 1; j <= b.length(); j++) {
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+            }
+            prev = cur;
+        }
+        return prev[b.length()];
     }
 
     private boolean supportsContent(String pkg, boolean play) {

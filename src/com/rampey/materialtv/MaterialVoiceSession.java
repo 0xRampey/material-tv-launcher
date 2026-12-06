@@ -17,6 +17,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.service.voice.VoiceInteractionSession;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -45,7 +47,6 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
     private final Handler main = new Handler(Looper.getMainLooper());
     private Palette colors = Palette.of(Palette.DEFAULT_SEED);
     private final java.util.Map<String, Palette> appColors = new java.util.HashMap<>();
-    private final java.util.Map<Integer, Typeface> fonts = new java.util.HashMap<>();
     private final JSONArray recent = new JSONArray();
     private final Runnable closeSoon = this::dismiss;
     private Voice<JSONObject, VoiceAgent.Result> loop;
@@ -56,8 +57,9 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
     private LinearLayout column, settings;
     private View scrim;
     private final VoiceFocusLease focus = new VoiceFocusLease();
-    private int generation;
-    private boolean active, listening, cued, launched;
+    private int generation, speechGen;
+    private boolean active, listening, cued, launched, ttsReady, keepSpeakingOnHide;
+    private TextToSpeech tts;
     private long showPreparedAt;
     private boolean firstVisibleDrawPending;
 
@@ -80,13 +82,108 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         loop = Voice.builder(getContext())
                 .hear(VoiceAssets.capture(getContext()))
                 .logTag("MaterialTvVoice")
-                .understand(new VoiceStages.Brain(agent))
+                .understand(new VoiceStages.Brain(getContext(), agent))
                 .act(new VoiceStages.Actions(actions::run)).build();
+        VoiceAssets.prepareAsync(getContext(), () -> {
+            if (loop != null && loop.isInstalled()) loop.preloadAsync("voice-load");
+        });
+        initTts();
         startupTiming("create", started);
+    }
+
+    private void initTts() {
+        tts = new TextToSpeech(getContext().getApplicationContext(), status -> {
+            if (status != TextToSpeech.SUCCESS || tts == null) return;
+            try {
+                tts.setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
+                java.util.Locale fallbackLoc = new java.util.Locale("en", "US");
+                int avail = tts.isLanguageAvailable(fallbackLoc);
+                if (avail < TextToSpeech.LANG_AVAILABLE) {
+                    fallbackLoc = new java.util.Locale("en", "IN");
+                    avail = tts.isLanguageAvailable(fallbackLoc);
+                }
+                tts.setLanguage(avail >= TextToSpeech.LANG_AVAILABLE ? fallbackLoc : java.util.Locale.getDefault());
+                selectVeronicaVoice();
+                tts.setPitch(1.02f);
+                tts.setSpeechRate(1.0f);
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override public void onStart(String utteranceId) { }
+                    @Override public void onDone(String utteranceId) { onSpeechDone(utteranceId); }
+                    @Override public void onError(String utteranceId) { onSpeechDone(utteranceId); }
+                });
+                ttsReady = true;
+            } catch (RuntimeException ignored) { }
+        });
+    }
+
+    private void selectVeronicaVoice() {
+        try {
+            java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
+            if (voices == null || voices.isEmpty()) return;
+            android.speech.tts.Voice best = null;
+            int bestScore = Integer.MIN_VALUE;
+            StringBuilder enList = new StringBuilder();
+            for (android.speech.tts.Voice v : voices) {
+                java.util.Locale loc = v.getLocale();
+                if (loc == null || !"en".equalsIgnoreCase(loc.getLanguage())) continue;
+                java.util.Set<String> feats = v.getFeatures();
+                if (feats != null && feats.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
+                if (enList.length() < 1200) {
+                    if (enList.length() > 0) enList.append(", ");
+                    enList.append(v.getName()).append("(q=").append(v.getQuality()).append(",net=").append(v.isNetworkConnectionRequired()).append(")");
+                }
+                int score = v.getQuality();
+                String name = v.getName().toLowerCase(java.util.Locale.ROOT);
+                String country = loc.getCountry();
+                if ("US".equalsIgnoreCase(country) || "GB".equalsIgnoreCase(country) || "IN".equalsIgnoreCase(country)) {
+                    score += 100;
+                }
+                if (v.isNetworkConnectionRequired()) score += 200;
+                // Strictly prefer verified Google natural female voices (note: -ene-/-end-/-tpd-/-tpf-/-rjs- are male).
+                if (name.contains("-tpc-")) {
+                    score += 650; // Smooth, warm, Siri-like Google female voice.
+                } else if (name.contains("-enc-")) {
+                    score += 560; // Soft, conversational Indian English female.
+                } else if (name.contains("-gba-") || name.contains("-fis-")) {
+                    score += 520; // Crisp UK female.
+                } else if (name.contains("-sfg-") || name.contains("-iob-") || name.contains("-ena-")
+                        || name.contains("female")) {
+                    score += 450;
+                } else if (name.contains("-male") || name.contains("male")
+                        || name.contains("-ene-") || name.contains("-end-") || name.contains("-enb-")
+                        || name.contains("-tpd-") || name.contains("-tpf-") || name.contains("-iol-")
+                        || name.contains("-iom-") || name.contains("-gbb-") || name.contains("-gbd-")
+                        || name.contains("-rjs-")) {
+                    score -= 2000;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = v;
+                }
+            }
+            if (best != null) {
+                if (best.getLocale() != null) tts.setLanguage(best.getLocale());
+                tts.setVoice(best);
+                android.util.Log.i("MaterialTvVoice", "tts_voice=" + best.getName() + " available=[" + enList + "]");
+            }
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void onSpeechDone(String utteranceId) {
+        if (utteranceId == null || !utteranceId.equals("reply-" + speechGen)) return;
+        main.post(() -> {
+            if (!active) return;
+            if (orb != null) orb.setMode(VoiceOrb.IDLE);
+            main.removeCallbacks(closeSoon);
+            main.postDelayed(closeSoon, 900);
+        });
     }
 
     @Override public void onPrepareShow(Bundle args, int flags) {
         showPreparedAt = SystemClock.elapsedRealtime();
+        keepSpeakingOnHide = false;
         cancelTurn();
         startupTiming("cancel_previous", showPreparedAt);
         final long micStarted = SystemClock.elapsedRealtime();
@@ -119,18 +216,18 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         orb = new VoiceOrb(getContext());
         orb.setContentDescription("Voice input");
         column.addView(orb, new LinearLayout.LayoutParams(dp(128), dp(128)));
-        status = text("One moment…", 22, colors.onSurface);
+        status = text("One moment…", 19, colors.onSurface);
         status.setGravity(Gravity.CENTER);
-        status.setMaxLines(2);
+        status.setMaxLines(5);
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setMaxWidth(width);
-        status.setPadding(dp(24), dp(10), dp(24), dp(10));
+        status.setPadding(dp(24), dp(12), dp(24), dp(12));
         LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(-2, -2);
         statusParams.topMargin = dp(4);
         column.addView(status, statusParams);
         status.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (status.getBackground() instanceof GradientDrawable)
-                ((GradientDrawable) status.getBackground()).setCornerRadius((b - t) / 2f);
+                ((GradientDrawable) status.getBackground()).setCornerRadius(Math.min(dp(26), (b - t) / 2f));
         });
         controls = text("", 14, colors.onSurfaceVariant, 300);
         controls.setGravity(Gravity.CENTER);
@@ -214,8 +311,10 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
                 if (!current()) return;
                 stopListening();
                 HomeActivity.beep(false);
-                if (useCloud && (heard.wav == null || heard.wav.length <= 44)) { message("Didn't hear anything", 1500); return; }
-                submit(turn, route, context, heard);
+                boolean hasAudio = heard.wav != null && heard.wav.length > 44;
+                String effectiveRoute = (!useCloud && heard.text.trim().isEmpty() && hasAudio) ? "cloud_audio" : route;
+                if ("cloud_audio".equals(effectiveRoute) && !hasAudio) { message("Didn't hear anything", 1500); return; }
+                submit(turn, effectiveRoute, context, heard);
             }
             @Override public void onNothing() { if (current()) { stopListening(); message("Didn't hear anything", 1500); } }
             @Override public void onError(String why) {
@@ -244,7 +343,7 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
                 // Voice.handle calls Act immediately after this callback. Abandon before dispatch,
                 // never after a pause/toggle or new-app action. Player callbacks are asynchronous.
                 focus.release(turn);
-                return result.error == null && (!useCloud || !result.heard.trim().isEmpty());
+                return result.error == null && (!useCloud || !result.heard.trim().isEmpty() || result.actions.length() > 0);
             }
             @Override public void onFinished(VoiceAgent.Result result, String note, boolean acted) {
                 long finished = SystemClock.elapsedRealtime();
@@ -256,17 +355,24 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
                     message(friendlyError(result), 3500);
                     return;
                 }
-                if (useCloud && result.heard.trim().isEmpty()) {
+                if (useCloud && result.heard.trim().isEmpty() && result.actions.length() == 0) {
                     message("Sorry, I couldn't catch that. Please try again", 2500); return;
                 }
                 String reply = note != null ? note : result.say.isEmpty()
                         ? result.actions.length() == 0 ? "Sorry, I couldn't catch that. Please try again" : "Command sent"
                         : result.say;
                 try {
-                    recent.put(new JSONObject().put("said", useCloud ? result.heard : heard.text).put("did", reply));
-                    while (recent.length() > 4) recent.remove(0);
+                    String said = useCloud ? (!result.heard.trim().isEmpty() ? result.heard : reply) : heard.text;
+                    recent.put(new JSONObject().put("said", said).put("did", reply));
+                    while (recent.length() > 6) recent.remove(0);
                 } catch (Exception ignored) { }
-                if (launched) dismiss(); else message(reply, 1800);
+                if (launched) {
+                    keepSpeakingOnHide = true;
+                    speakBrief(reply);
+                    dismiss();
+                } else {
+                    speakAndShow(reply);
+                }
             }
         });
     }
@@ -319,7 +425,9 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         }
     }
 
-    private String selectedRoute() { return "local_stt"; }
+    private String selectedRoute() {
+        return (loop != null && (loop.recognizerLoaded() || loop.isInstalled())) ? "local_stt" : "cloud_audio";
+    }
     private String modelFor(String route) {
         String custom = agent == null ? "" : agent.configuredModel();
         if (!custom.isEmpty()) return custom;
@@ -351,7 +459,7 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         status.setTextColor(colors.onSurface);
         GradientDrawable pill = new GradientDrawable();
         pill.setColor(colors.containerHigh);
-        pill.setCornerRadius(status.getHeight() > 0 ? status.getHeight() / 2f : dp(28));
+        pill.setCornerRadius(status.getHeight() > 0 ? Math.min(dp(26), status.getHeight() / 2f) : dp(26));
         status.setBackground(pill);
         controls.setTextColor(colors.onSurfaceVariant);
         controls.setShadowLayer(dp(3), 0, dp(1), colors.surface);
@@ -393,6 +501,37 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         main.removeCallbacks(closeSoon);
         if (delay > 0) main.postDelayed(closeSoon, delay);
     }
+
+    private void speakAndShow(String words) {
+        focus.release(generation);
+        status.setText(words);
+        main.removeCallbacks(closeSoon);
+        if (ttsReady && tts != null) {
+            speechGen++;
+            orb.setMode(VoiceOrb.SPEAKING);
+            tts.speak(words, TextToSpeech.QUEUE_FLUSH, null, "reply-" + speechGen);
+            // Safety fallback if TTS engine fails to emit onDone.
+            long maxWait = Math.min(14_000L, Math.max(4_000L, words.length() * 110L));
+            main.postDelayed(closeSoon, maxWait);
+        } else {
+            orb.setMode(VoiceOrb.IDLE);
+            long readWait = Math.min(6_500L, Math.max(2_200L, words.length() * 55L));
+            main.postDelayed(closeSoon, readWait);
+        }
+    }
+
+    private void speakBrief(String words) {
+        if (!ttsReady || tts == null || words == null || words.trim().isEmpty()) return;
+        speechGen++;
+        tts.speak(words, TextToSpeech.QUEUE_FLUSH, null, "launch-" + speechGen);
+    }
+
+    private void stopSpeaking() {
+        speechGen++;
+        if (tts != null) {
+            try { tts.stop(); } catch (RuntimeException ignored) { }
+        }
+    }
     private void showSettings() {
         dismiss();
         getContext().startActivity(new Intent(getContext(), TvControlActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -402,8 +541,8 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         if (key == KeyEvent.KEYCODE_MENU) { if (event.getRepeatCount() == 0) showSettings(); return true; }
         return super.onKeyDown(key, event);
     }
-    @Override public void onBackPressed() { dismiss(); }
-    @Override public void onCloseSystemDialogs() { dismiss(); }
+    @Override public void onBackPressed() { keepSpeakingOnHide = false; dismiss(); }
+    @Override public void onCloseSystemDialogs() { keepSpeakingOnHide = false; dismiss(); }
     @Override public void onHide() {
         cancelTurn();
         active = false;
@@ -412,9 +551,14 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         super.onHide();
     }
     @Override public void onDestroy() {
+        keepSpeakingOnHide = false;
         cancelTurn();
         active = false;
         if (visibleSession == this) visibleSession = null;
+        if (tts != null) {
+            try { tts.shutdown(); } catch (RuntimeException ignored) { }
+            tts = null;
+        }
         if (loop != null) loop.release();
         super.onDestroy();
     }
@@ -428,6 +572,7 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
     private void cancelTurn() {
         firstVisibleDrawPending = false;
         generation++;
+        if (!keepSpeakingOnHide) stopSpeaking();
         settlePresentation();
         main.removeCallbacks(closeSoon);
         stopListening();
@@ -479,15 +624,7 @@ final class MaterialVoiceSession extends VoiceInteractionSession {
         view.setTextSize(size);
         view.setTextColor(color);
         view.setIncludeFontPadding(false);
-        Typeface font = fonts.get(weight);
-        if (font == null) {
-            try {
-                font = new Typeface.Builder(getContext().getAssets(), "fonts/GoogleSansFlex.ttf")
-                        .setFontVariationSettings("'wght' " + weight + ", 'opsz' 24, 'ROND' 0").build();
-            } catch (RuntimeException ignored) { font = Typeface.create("sans-serif", Typeface.NORMAL); }
-            fonts.put(weight, font);
-        }
-        view.setTypeface(font);
+        view.setTypeface(Fonts.get(getContext(), weight, 24));
         return view;
     }
     private void startupTiming(String stage, long started) {
