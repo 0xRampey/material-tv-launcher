@@ -9,7 +9,8 @@ openrouter_key
 __pycache__/
 *.pyc
 
-# Local Moonshine STT weights
+# Local offline STT weights
 assets/voice/*.ort
+assets/voice/parakeet.onnx
 assets/voice/tokens.txt
 
