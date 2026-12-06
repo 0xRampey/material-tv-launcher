@@ -52,10 +52,13 @@ final class ButtonGroup extends LinearLayout {
             b.setTypeface(face);
             b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
             b.setGravity(Gravity.CENTER);
-            b.setPadding(dp(20), dp(11), dp(22), dp(11));
+            b.setPadding(icons != null && i < icons.length && icons[i] != 0 ? dp(20) : dp(18),
+                    dp(11),
+                    icons != null && i < icons.length && icons[i] != 0 ? dp(22) : dp(18),
+                    dp(11));
             b.setFocusable(true);
             b.setClickable(true);
-            Drawable icon = context.getDrawable(icons[i]);
+            Drawable icon = icons != null && i < icons.length && icons[i] != 0 ? context.getDrawable(icons[i]) : null;
             if (icon != null) {
                 icon.setBounds(0, 0, dp(18), dp(18));
                 b.setCompoundDrawablesRelative(icon, null, null, null);
