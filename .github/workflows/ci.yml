@@ -55,7 +55,7 @@ jobs:
       group: material-tv-release
       cancel-in-progress: false
     env:
-      KEYSTORE: ${{ runner.temp }}/material-tv-release.keystore
+      KEYSTORE: /tmp/material-tv-release.keystore
       KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
     steps:
