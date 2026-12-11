@@ -1,0 +1,129 @@
+name: Test and build
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launcher-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      sha: ${{ steps.tested.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == '0xRampey/material-tv-launcher' && 'refs/heads/main' || github.sha }}
+      - name: Record the exact commit under test
+        id: tested
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0'
+      - name: Assistant and installer regressions
+        run: python3 -B -m unittest discover -s tests/assistant -p 'test_*.py'
+      - name: Release regressions
+        run: python3 -B -m unittest discover -s tests/ci -p 'test_*.py'
+      - name: Capture and audio-focus regressions
+        run: bash tests/voice/run.sh
+      - name: Prepare pinned capture runtime
+        run: python3 scripts/prepare-voice.py
+      - name: Build test APK with a disposable debug signer
+        env:
+          HOME: ${{ runner.temp }}/ci-home
+        run: bash build.sh
+      - name: Package installable test bundle
+        run: python3 scripts/release.py package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test-apk-and-setup
+          path: build/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == '0xRampey/material-tv-launcher'
+    needs: test-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      KEYSTORE: /tmp/material-tv-release.keystore
+      KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+      TESTED_SHA: ${{ needs.test-build.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.test-build.outputs.sha }}
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0'
+      - name: Require the original release signer
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+          import sys
+
+          if not all(os.environ.get(name) for name in ('KEYSTORE_BASE64', 'KEYSTORE_PASS', 'KEY_ALIAS')):
+              sys.exit('Release blocked: configure the original signing keystore/password secrets and ANDROID_KEY_ALIAS variable; see docs/ci.md.')
+          os.umask(0o077)
+          Path(os.environ['KEYSTORE']).write_bytes(base64.b64decode(os.environ['KEYSTORE_BASE64'], validate=True))
+          PY
+      - name: Choose the next release version
+        id: version
+        run: python3 scripts/release.py version --sha "$TESTED_SHA" --output "$GITHUB_OUTPUT"
+      - name: Prepare pinned capture runtime
+        run: python3 scripts/prepare-voice.py
+      - name: Build signed release APK
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          bash build.sh
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs build/material-tv-launcher.apk | python3 scripts/release.py check-certificate
+      - name: Package the five release assets
+        run: python3 scripts/release.py package
+      - name: Publish the release for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --target "$TESTED_SHA" \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            --latest \
+            build/release/material-tv-launcher.apk \
+            build/release/install.sh \
+            build/release/uninstall.sh \
+            build/release/material-tv-setup.zip \
+            build/release/SHA256SUMS
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f -- "$KEYSTORE"
