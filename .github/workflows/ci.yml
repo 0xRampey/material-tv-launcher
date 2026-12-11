@@ -8,14 +8,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: launcher-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      sha: ${{ steps.tested.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == '0xRampey/material-tv-launcher' && 'refs/heads/main' || github.sha }}
+      - name: Record the exact commit under test
+        id: tested
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with:
           distribution: temurin
@@ -51,18 +61,17 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
-    concurrency:
-      group: material-tv-release
-      cancel-in-progress: false
     env:
       KEYSTORE: /tmp/material-tv-release.keystore
       KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+      TESTED_SHA: ${{ needs.test-build.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ needs.test-build.outputs.sha }}
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with:
           distribution: temurin
@@ -87,7 +96,7 @@ jobs:
           PY
       - name: Choose the next release version
         id: version
-        run: python3 scripts/release.py version --sha "$GITHUB_SHA" --output "$GITHUB_OUTPUT"
+        run: python3 scripts/release.py version --sha "$TESTED_SHA" --output "$GITHUB_OUTPUT"
       - name: Prepare pinned capture runtime
         run: python3 scripts/prepare-voice.py
       - name: Build signed release APK
@@ -106,7 +115,7 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           gh release create "$RELEASE_TAG" \
-            --target "$GITHUB_SHA" \
+            --target "$TESTED_SHA" \
             --title "$RELEASE_TAG" \
             --generate-notes \
             --latest \

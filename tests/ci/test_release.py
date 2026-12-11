@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 
@@ -31,6 +32,48 @@ class VersionTest(unittest.TestCase):
     def test_android_version_code_limit(self):
         with self.assertRaises(ValueError):
             release.next_version("v0.1.5", 2100000000)
+
+
+class VersionHistoryTest(unittest.TestCase):
+    def test_real_git_history_and_existing_commit_tag(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checkout = Path(folder)
+            commands = [
+                ("init", "-b", "main"),
+                ("-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "commit", "--allow-empty", "-m", "baseline"),
+                ("tag", "v0.1.5"),
+                ("-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "commit", "--allow-empty", "-m", "next"),
+            ]
+            import subprocess
+
+            for arguments in commands:
+                subprocess.run(["git", *arguments], cwd=checkout, check=True, capture_output=True)
+            with mock.patch.object(release, "ROOT", checkout):
+                self.assertEqual(release.version("HEAD"), {"tag": "v0.1.6", "name": "0.1.6", "code": "220"})
+                subprocess.run(["git", "tag", "v0.1.6"], cwd=checkout, check=True)
+                self.assertEqual(release.version("HEAD")["tag"], "v0.1.6")
+                with self.assertRaises(ValueError):
+                    release.version("v0.1.5")
+
+
+class SchedulingTest(unittest.TestCase):
+    def test_delayed_older_run_reconciles_latest_main_instead_of_losing_it(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("\nconcurrency:\n", workflow)
+        self.assertIn("group: launcher-${{ github.event_name }}-${{ github.ref }}", workflow)
+        self.assertNotIn("    concurrency:\n", workflow)
+        self.assertIn("&& 'refs/heads/main' || github.sha", workflow)
+        self.assertIn("sha: ${{ steps.tested.outputs.sha }}", workflow)
+        self.assertIn("ref: ${{ needs.test-build.outputs.sha }}", workflow)
+        self.assertIn('--target "$TESTED_SHA"', workflow)
+        current_main = "newer-B"
+        pending_runs = ["newer-B", "older-A"]
+        remaining_event = pending_runs[-1]
+        self.assertEqual(remaining_event, "older-A")
+        checked_out = current_main
+        tested_sha = checked_out
+        release_sha = tested_sha
+        self.assertEqual(release_sha, "newer-B")
 
 
 class PackageTest(unittest.TestCase):

@@ -9,8 +9,9 @@ debug signer and cannot update a public release or another run's test APK.
 
 ## Automatic version scheme
 
-After tests pass on a push to `main`, the release job checks out that exact commit
-with all history and tags. It increments the patch component of the highest stable
+On a main push, the complete workflow shares one concurrency group, including tests.
+When admitted, it checks out the current main head, tests it, and hands that exact
+SHA to the release job with all history and tags. It increments the patch component of the highest stable
 `vMAJOR.MINOR.PATCH` tag reachable from that commit: `v0.1.5` becomes `v0.1.6`.
 Non-stable tags are named in the log and ignored. An existing stable tag at the
 same commit is reused, so a rerun cannot silently create another version for it.
@@ -18,9 +19,11 @@ same commit is reused, so a rerun cannot silently create another version for it.
 Android's `VERSION_CODE` is `219 + git rev-list --count v0.1.5..HEAD`.
 This increases from v0.1.5's code 219 as commits accumulate on main, including
 squash merges, without making a version-bump commit or recursively triggering CI.
-Rewriting main's history is unsupported. Release jobs share one concurrency group
-and are never cancelled mid-publication. GitHub may replace pending jobs when
-several merges arrive together; the newest pending commit includes those changes.
+Rewriting main's history is unsupported. Runs are never cancelled mid-publication.
+GitHub may replace pending runs, including with a delayed older push/rerun; whichever
+run remains reconciles current main at checkout, not the possibly old event SHA.
+Thus an older test completion cannot cancel an independently queued newer release.
+Several fast merges can be combined into one release of the latest tested head.
 
 The release job builds the APK again with the calculated version, checks that its
 certificate matches v0.1.5, and publishes these five assets using `GITHUB_TOKEN`:
